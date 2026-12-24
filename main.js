@@ -18,6 +18,7 @@ let onlystart = false;
 let trainConnection = false;
 let actualDriving = false;
 let calcScheduleData = null;
+let runTimeModel = null;
 let stationCodeToName = {};
 let stationInfoByName = {};
 let rawData = [];
@@ -910,7 +911,17 @@ async function initMap() {
     async function loadCalcSchedule() {
         const dateStr = dateSelector.value.replace(/-/g, '');
         const mmdd = dateStr.slice(4, 8);
+        if (!runTimeModel) {
+            try {
+                const modelRes = await fetch('run_time_model.json');
+                runTimeModel = ActualDriving.createModel(await modelRes.json());
+            } catch (err) {
+                console.error("Failed to load run time model", err);
+            }
+        }
         if (!calcScheduleData || currentCalcMmdd !== mmdd) {
+            // Never fall back to the records of another date.
+            calcScheduleData = null;
             try {
                 const calcRes = await fetch(`https://raw.githubusercontent.com/4960fh7/TDX_Fetch/main/merged_train_data_${mmdd}.json`);
                 const calcJson = await calcRes.json();
@@ -1103,7 +1114,7 @@ async function initMap() {
             const stopsMap = getTrainData(state.selectedLine).reduce((acc, curr) => {
                 if (curr.isVirtual) return acc;
                 if (!acc[curr.x]) acc[curr.x] = { arr: null, dep: null };
-                if (acc[curr.x].arr === null) acc[curr.x].arr = Math.ceil(curr.y);
+                if (acc[curr.x].arr === null) acc[curr.x].arr = roundArrival(curr.y);
                 else acc[curr.x].dep = Math.floor(curr.y);
                 return acc;
             }, {});
@@ -1746,266 +1757,24 @@ async function initMap() {
         renderBaseLayers();
     };
 
-    function processActualDriving(dataList) {
-        if (!dataList || !calcScheduleData) return;
-        dataList.forEach(train => {
-            if (train.actualData) return;
-            let calcDataRaw = calcScheduleData[train.number];
-            if (!calcDataRaw) {
-                train.actualData = train.data;
-                return;
-            }
-            let originalStops = [];
-            let i = 0;
-            while (i < train.data.length) {
-                let p1 = train.data[i];
-                let p2 = (i + 1 < train.data.length && train.data[i + 1].x === p1.x) ? train.data[i + 1] : p1;
-                originalStops.push({ x: p1.x, arr: p1.y, dep: p2.y, isSeam: p1.isSeam });
-                i += (p2 === p1) ? 1 : 2;
-            }
-            let tempCalcStops = [];
-            calcDataRaw.forEach(p => {
-                let stName = stationCodeToName[p.StationID];
-                let timeStr = p.Update || p.Time;
-                if (stName && timeStr) {
-                    let [h, m, s] = timeStr.split(':').map(Number);
-                    tempCalcStops.push({ x: stName, time: h * 60 + m + s / 60 });
-                }
-            });
-            if (tempCalcStops.length === 0) {
-                train.actualData = train.data;
-                return;
-            }
-            let calcOffset = 0;
-            let firstMatchOrig = originalStops.find(o => tempCalcStops.some(c => c.x === o.x.split('_')[0]));
-            if (firstMatchOrig) {
-                let firstCalc = tempCalcStops.find(c => c.x === firstMatchOrig.x.split('_')[0]);
-                calcOffset = Math.round((firstMatchOrig.dep - firstCalc.time) / 1440) * 1440;
-            }
-            let calc_prev_raw_y = -1;
-            let calc_current_offset = calcOffset;
-            tempCalcStops.forEach(p => {
-                let raw_y = p.time;
-                if (calc_prev_raw_y !== -1 && raw_y < calc_prev_raw_y - 720) calc_current_offset += 1440;
-                else if (calc_prev_raw_y !== -1 && raw_y > calc_prev_raw_y + 720) calc_current_offset -= 1440;
-                calc_prev_raw_y = raw_y;
-                p.time = raw_y + calc_current_offset;
-            });
+    // Reconstructs the actual run of a train once and caches it (see actual_driving.js).
+    function processActualDriving(train) {
+        if (!calcScheduleData || !runTimeModel) return;
+        // The records belong to the selected date, so they say nothing about yesterday's run.
+        const records = yrawData.includes(train) ? null : calcScheduleData[train.number];
+        const result = ActualDriving.reconstruct(train, records, stationCodeToName, runTimeModel);
+        train.actualData = result ? result.points : train.data;
+    }
 
-            let groupedVisits = [];
-            let currentVisit = null;
-            tempCalcStops.forEach(p => {
-                if (!currentVisit || currentVisit.x !== p.x) {
-                    currentVisit = { x: p.x, times: [p.time] };
-                    groupedVisits.push(currentVisit);
-                } else {
-                    if (currentVisit.times[currentVisit.times.length - 1] !== p.time) {
-                        currentVisit.times.push(p.time);
-                    }
-                }
-            });
-
-            if (originalStops.length > 0) {
-                let originStop = originalStops[0];
-                let destStop = originalStops[originalStops.length - 1];
-                let originName = originStop.x.split('_')[0];
-                let destName = destStop.x.split('_')[0];
-                let originDep = originStop.dep;
-
-                groupedVisits.forEach(visit => {
-                    if (visit.x !== originName) {
-                        visit.times = visit.times.filter(t => t >= originDep);
-                    } else {
-                        // 移除發車前過久的無效紀錄 (允許提早1小時進站準備)
-                        visit.times = visit.times.filter(t => t >= originDep - 60);
-                    }
-                });
-                groupedVisits = groupedVisits.filter(v => v.times.length > 0);
-
-                let destArrival = null;
-                for (let i = 0; i < groupedVisits.length; i++) {
-                    let v = groupedVisits[i];
-                    if (v.x === destName) {
-                        if (originName !== destName) {
-                            destArrival = v.times[0];
-                            break;
-                        } else {
-                            if (i > 0 && v.times[0] > originDep + 60) {
-                                destArrival = v.times[0];
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                groupedVisits.forEach(visit => {
-                    if (visit.x !== destName) {
-                        visit.times = visit.times.filter(t => {
-                            if (destArrival !== null && t > destArrival) return false;
-                            // 跨過午夜的資料算在抵達終點站之後的資料
-                            if (t >= 1440 && t > destStop.arr) return false;
-                            // (保留 t > destStop.arr 判斷，避免誤刪表定就是跨夜的夜車正常紀錄，若只是一般白天車則 t >= 1440 必定大於 destStop.arr 而被剔除)
-                            return true;
-                        });
-                    } else {
-                        // 針對終點站，也移除跨過午夜且大於表定抵達時間過多的極端異常值 (避免終點站隔天清晨的雜訊)
-                        visit.times = visit.times.filter(t => {
-                            if (t >= 1440 && t > destStop.arr + 120) return false;
-                            return true;
-                        });
-                    }
-                });
-                groupedVisits = groupedVisits.filter(v => v.times.length > 0);
-            }
-
-            // 6分鐘間隔斷點規則：若最後一筆與前一筆間隔大於6分鐘則捨去結尾雜訊 (中間間隔大於6則保留)
-            groupedVisits.forEach(visit => {
-                while (visit.times.length >= 2) {
-                    let last = visit.times[visit.times.length - 1];
-                    let prev = visit.times[visit.times.length - 2];
-                    if (last - prev > 6) {
-                        visit.times.pop();
-                    } else {
-                        break;
-                    }
-                }
-            });
-
-            let calcStops = [];
-            groupedVisits.forEach(visit => {
-                let firstTime = visit.times[0];
-                let lastTime = visit.times[visit.times.length - 1];
-                let dynamicSpan = lastTime - firstTime;
-
-                let origStop = originalStops.find(o => o.x.split('_')[0] === visit.x);
-                if (!origStop) {
-                    calcStops.push({ x: visit.x, arr: firstTime, dep: lastTime, isVirtual: true, isMatched: false });
-                } else {
-                    let scheduledSpan = origStop.dep - origStop.arr;
-                    if (scheduledSpan < 1) scheduledSpan = 1;
-                    if (dynamicSpan < scheduledSpan) {
-                        calcStops.push({ x: visit.x, arr: lastTime - scheduledSpan, dep: lastTime, isMatched: true });
-                    } else {
-                        calcStops.push({ x: visit.x, arr: firstTime, dep: lastTime, isMatched: true });
-                    }
-                }
-            });
-
-            let mergedStops = [];
-            let origIdx = 0;
-            let calcIdx = 0;
-            while (origIdx < originalStops.length || calcIdx < calcStops.length) {
-                let orig = originalStops[origIdx];
-                let calc = calcStops[calcIdx];
-                if (orig && calc && orig.x.split('_')[0] === calc.x) {
-                    mergedStops.push({
-                        x: orig.x, arr: calc.arr, dep: calc.dep,
-                        isSeam: orig.isSeam, isMatched: true,
-                        delayArr: calc.arr - orig.arr,
-                        delayDep: calc.dep - orig.dep
-                    });
-                    origIdx++; calcIdx++;
-                } else {
-                    let origInCalc = orig ? calcStops.slice(calcIdx).findIndex(c => c.x === orig.x.split('_')[0]) : -1;
-                    let calcInOrig = calc ? originalStops.slice(origIdx).findIndex(o => o.x.split('_')[0] === calc.x) : -1;
-
-                    if (!calc) {
-                        mergedStops.push({ x: orig.x, arr: orig.arr, dep: orig.dep, isSeam: orig.isSeam, isOrigOnly: true });
-                        origIdx++;
-                    } else if (!orig) {
-                        mergedStops.push({ x: calc.x, arr: calc.arr, dep: calc.dep, isVirtual: true });
-                        calcIdx++;
-                    } else if (calcInOrig === -1 && origInCalc !== -1) {
-                        mergedStops.push({ x: calc.x, arr: calc.arr, dep: calc.dep, isVirtual: true });
-                        calcIdx++;
-                    } else if (origInCalc === -1 && calcInOrig !== -1) {
-                        mergedStops.push({ x: orig.x, arr: orig.arr, dep: orig.dep, isSeam: orig.isSeam, isOrigOnly: true });
-                        origIdx++;
-                    } else {
-                        let anyMatchRemaining = false;
-                        for (let k = origIdx; k < originalStops.length; k++) {
-                            if (calcStops.slice(calcIdx).some(c => c.x === originalStops[k].x.split('_')[0])) {
-                                anyMatchRemaining = true;
-                                break;
-                            }
-                        }
-
-                        if (!anyMatchRemaining) {
-                            mergedStops.push({ x: calc.x, arr: calc.arr, dep: calc.dep, isVirtual: true });
-                            calcIdx++;
-                        } else {
-                            let lastDelay = mergedStops.length > 0 && mergedStops[mergedStops.length - 1].delayDep !== undefined ? mergedStops[mergedStops.length - 1].delayDep : 0;
-                            if (calc.dep < orig.arr + lastDelay) {
-                                mergedStops.push({ x: calc.x, arr: calc.arr, dep: calc.dep, isVirtual: true });
-                                calcIdx++;
-                            } else {
-                                mergedStops.push({ x: orig.x, arr: orig.arr, dep: orig.dep, isSeam: orig.isSeam, isOrigOnly: true });
-                                origIdx++;
-                            }
-                        }
-                    }
-                }
-            }
-            for (let j = 0; j < mergedStops.length; j++) {
-                if (mergedStops[j].isOrigOnly) {
-                    let prevMatchedIdx = -1;
-                    for (let k = j - 1; k >= 0; k--) {
-                        if (mergedStops[k].isMatched) { prevMatchedIdx = k; break; }
-                    }
-                    let nextMatchedIdx = -1;
-                    for (let k = j + 1; k < mergedStops.length; k++) {
-                        if (mergedStops[k].isMatched) { nextMatchedIdx = k; break; }
-                    }
-
-                    let offset = 0;
-                    if (prevMatchedIdx !== -1 && nextMatchedIdx !== -1) {
-                        offset = (mergedStops[prevMatchedIdx].delayDep + mergedStops[nextMatchedIdx].delayArr) / 2;
-                    } else if (prevMatchedIdx !== -1) {
-                        offset = mergedStops[prevMatchedIdx].delayDep;
-                    } else if (nextMatchedIdx !== -1) {
-                        offset = mergedStops[nextMatchedIdx].delayArr;
-                    }
-
-                    mergedStops[j].arr += offset;
-                    mergedStops[j].dep += offset;
-
-                    if (j > 0 && mergedStops[j].arr < mergedStops[j - 1].dep) {
-                        let diff = mergedStops[j - 1].dep - mergedStops[j].arr;
-                        mergedStops[j].arr += diff;
-                        mergedStops[j].dep += diff;
-                    }
-                }
-            }
-            let newActualData = [];
-            let currentY = -Infinity;
-            mergedStops.forEach(stop => {
-                let p1 = { x: stop.x, y: stop.arr };
-                if (stop.isSeam) p1.isSeam = true;
-                if (stop.isVirtual) p1.isVirtual = true;
-
-                let p2 = { x: stop.x, y: stop.dep };
-                if (stop.isVirtual) p2.isVirtual = true;
-
-                if (p1.y < currentY) p1.y = currentY;
-                currentY = p1.y;
-                newActualData.push(p1);
-
-                if (p2.y !== stop.arr) {
-                    if (p2.y < currentY) p2.y = currentY;
-                    currentY = p2.y;
-                    newActualData.push(p2);
-                } else {
-                    newActualData.push({ x: stop.x, y: p1.y, isVirtual: stop.isVirtual });
-                }
-            });
-            train.actualData = newActualData;
-        });
+    // Timetable arrivals are rounded up; recorded times keep the minute, so arrival <= departure.
+    function roundArrival(minutes) {
+        return actualDriving ? Math.floor(minutes) : Math.ceil(minutes);
     }
 
     function getTrainData(train) {
         if (!train) return [];
         if (actualDriving) {
-            if (!train.actualData) processActualDriving([train]);
+            if (!train.actualData) processActualDriving(train);
             return train.actualData || train.data;
         }
         return train.data;
@@ -2279,7 +2048,7 @@ async function initMap() {
                 if (isTodayTrain && arrRaw < 1560) {
                     scheduleData.push({
                         station: displayName,
-                        arr: Math.ceil(arrRaw),
+                        arr: roundArrival(arrRaw),
                         dep: Math.floor(depRaw),
                         yCoord: state.stationDistances[name],
                         renderX: Math.min(Math.floor(depRaw), 1560)
@@ -2289,7 +2058,7 @@ async function initMap() {
                 if (isYesterdayTrain && depRaw >= 1560) {
                     scheduleData.push({
                         station: displayName,
-                        arr: Math.ceil(arrRaw - 1440),
+                        arr: roundArrival(arrRaw - 1440),
                         dep: Math.floor(depRaw - 1440),
                         yCoord: state.stationDistances[name],
                         renderX: Math.max(Math.floor(depRaw - 1440), 120)

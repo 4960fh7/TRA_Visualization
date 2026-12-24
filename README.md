@@ -17,6 +17,7 @@ This project provides a web-based visualization tool for Taiwan Railway data. It
 
 The website is automatically built by GitHub Pages based on the static files:
 - `index.html` and `main.js`: Core structure and logic of the website.
+- `actual_driving.js`: Reconstructs actual running times from sparse 5-minute live records.
 - `style.css` and `fonts/`: Theme, styling, and typography.
 
 ### Data
@@ -30,6 +31,15 @@ To update the daily train schedule data, simply execute the python script below:
 
 ```bash
 python fetch.py
+```
+
+### Run Time Model
+
+The actual driving mode relies on `run_time_model.json`, the typical run time between stations for each train type. Rebuild it after a major timetable change (requires `numpy`):
+
+```bash
+git clone --depth 1 https://github.com/4960fh7/TDX_Fetch.git ../TDX_Fetch
+python build_run_time_model.py --records ../TDX_Fetch
 ```
 
 ## Feedback & Contribution
